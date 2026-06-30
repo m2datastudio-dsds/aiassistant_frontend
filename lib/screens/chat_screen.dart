@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../accessibility/accessibility_controller.dart';
+import '../location/location_context.dart';
 import '../localization/app_locale_controller.dart';
 import '../localization/app_strings.dart';
 import '../net/api_client.dart';
@@ -17,10 +18,12 @@ class ChatScreen extends StatefulWidget {
     this.conversationId,
     this.initialQuickAction,
     this.initialQuickActionText,
+    this.initialMessage,
   });
   final String? conversationId;
   final String? initialQuickAction;
   final String? initialQuickActionText;
+  final String? initialMessage;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -28,6 +31,7 @@ class ChatScreen extends StatefulWidget {
 
 class _ChatScreenState extends State<ChatScreen> {
   final _chat = ChatApi();
+  final _location = LocationContextService();
   final _onboardingStore = OnboardingStore();
   final _input = TextEditingController();
   final _scroll = ScrollController();
@@ -120,6 +124,10 @@ class _ChatScreenState extends State<ChatScreen> {
 
   bool get _busy => _loading || _regenerating || _editResending;
 
+  Future<UserLocationContext?> _locationContext() {
+    return _location.currentContextIfEnabled();
+  }
+
   String? get _lastAssistantMessageId {
     for (final message in _messages.reversed) {
       if (message.role == 'ASSISTANT') return message.id;
@@ -201,6 +209,13 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _runInitialQuickActionIfNeeded() async {
     if (_initialActionHandled) return;
+    final initialMessage = widget.initialMessage?.trim();
+    if (initialMessage != null && initialMessage.isNotEmpty) {
+      _initialActionHandled = true;
+      await _sendText(initialMessage);
+      return;
+    }
+
     final action = widget.initialQuickAction?.trim();
     if (action == null || action.isEmpty) return;
     final initialText = widget.initialQuickActionText?.trim() ?? '';
@@ -228,11 +243,13 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final preferredLanguage =
           AppLocaleScope.of(context).preferredAiLanguageCode;
+      final locationContext = await _locationContext();
       final (cid, userMsg, assistantMsg) = await _chat.sendMessage(
         conversationId: _conversationId,
         message: text,
         preferredLanguage: preferredLanguage,
         onboardingProfile: _onboardingProfile,
+        locationContext: locationContext,
         incognito: _incognito,
         history: _incognito ? _messages : null,
       );
@@ -271,11 +288,13 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final preferredLanguage =
           AppLocaleScope.of(context).preferredAiLanguageCode;
+      final locationContext = await _locationContext();
       final reply = await _chat.regenerateResponse(
         conversationId: cid,
         assistantMessageId: targetId,
         preferredLanguage: preferredLanguage,
         onboardingProfile: _onboardingProfile,
+        locationContext: locationContext,
       );
       if (!mounted) return;
       setState(() {
@@ -383,6 +402,7 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final preferredLanguage =
           AppLocaleScope.of(context).preferredAiLanguageCode;
+      final locationContext = await _locationContext();
       late final ChatMessage userMsg;
       late final ChatMessage assistantMsg;
 
@@ -395,6 +415,7 @@ class _ChatScreenState extends State<ChatScreen> {
           message: edited,
           preferredLanguage: preferredLanguage,
           onboardingProfile: _onboardingProfile,
+          locationContext: locationContext,
           incognito: true,
           history: history,
         );
@@ -407,6 +428,7 @@ class _ChatScreenState extends State<ChatScreen> {
           message: edited,
           preferredLanguage: preferredLanguage,
           onboardingProfile: _onboardingProfile,
+          locationContext: locationContext,
         );
         userMsg = nextUserMsg;
         assistantMsg = nextAssistantMsg;
@@ -524,12 +546,14 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final preferredLanguage =
           AppLocaleScope.of(context).preferredAiLanguageCode;
+      final locationContext = await _locationContext();
       final (cid, userMsg, assistantMsg) = await _chat.sendQuickAction(
         conversationId: _conversationId,
         action: actionName,
         text: textOverride.isNotEmpty ? textOverride : _input.text.trim(),
         preferredLanguage: preferredLanguage,
         onboardingProfile: _onboardingProfile,
+        locationContext: locationContext,
         incognito: _incognito,
         history: _incognito ? _messages : null,
       );
@@ -572,7 +596,7 @@ class _ChatScreenState extends State<ChatScreen> {
       case 'reminder':
         await Navigator.of(context).push(
           MaterialPageRoute(
-            builder: (_) => RemindersScreen(initialAiPrompt: composerText),
+            builder: (_) => const RemindersScreen(),
           ),
         );
         return;

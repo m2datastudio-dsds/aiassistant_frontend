@@ -103,6 +103,7 @@ class _EmailHubScreenState extends State<EmailHubScreen> {
   String? _nextPageToken;
   String _query = '';
   _Mailbox _mailbox = _Mailbox.inbox;
+  bool _smartInbox = true;
   bool _composerShown = false;
   OnboardingProfile? _onboardingProfile;
 
@@ -140,6 +141,7 @@ class _EmailHubScreenState extends State<EmailHubScreen> {
           ? await _emailApi.listThreads(
               query: _combinedQuery,
               pageToken: reset ? null : _nextPageToken,
+              triage: _smartInbox && _mailbox == _Mailbox.inbox,
             )
           : EmailThreadsPage(
               threads: const [],
@@ -205,6 +207,16 @@ class _EmailHubScreenState extends State<EmailHubScreen> {
     _load();
   }
 
+  void _toggleSmartInbox(bool value) {
+    if (_smartInbox == value) return;
+    setState(() {
+      _smartInbox = value;
+      _nextPageToken = null;
+      _threads = const [];
+    });
+    _load();
+  }
+
   void _runSearch() {
     setState(() {
       _query = _search.text.trim();
@@ -232,6 +244,10 @@ class _EmailHubScreenState extends State<EmailHubScreen> {
                       messageCount: item.messageCount,
                       isStarred: updated.isStarred,
                       isInTrash: updated.isInTrash,
+                      isUnread: item.isUnread,
+                      triagePriority: item.triagePriority,
+                      triageReason: item.triageReason,
+                      triageScore: item.triageScore,
                       lastMessageAt: item.lastMessageAt,
                     )
                   : item,
@@ -279,6 +295,10 @@ class _EmailHubScreenState extends State<EmailHubScreen> {
                       messageCount: item.messageCount,
                       isStarred: updated.isStarred,
                       isInTrash: updated.isInTrash,
+                      isUnread: item.isUnread,
+                      triagePriority: item.triagePriority,
+                      triageReason: item.triageReason,
+                      triageScore: item.triageScore,
                       lastMessageAt: item.lastMessageAt,
                     )
                   : item,
@@ -650,7 +670,7 @@ class _EmailHubScreenState extends State<EmailHubScreen> {
                                   ),
                                   const SizedBox(width: 16),
                                   Expanded(
-                                    child: _MailboxList(
+                                  child: _MailboxList(
                                       connected: connected,
                                       mailbox: _mailbox,
                                       visibleCount: visibleCount,
@@ -667,6 +687,11 @@ class _EmailHubScreenState extends State<EmailHubScreen> {
                                       onSearch: _runSearch,
                                       onRefresh: _load,
                                       onLoadMore: () => _load(reset: false),
+                                      smartInboxEnabled:
+                                          _smartInbox && _mailbox == _Mailbox.inbox,
+                                      showSmartInboxToggle:
+                                          _mailbox == _Mailbox.inbox,
+                                      onToggleSmartInbox: _toggleSmartInbox,
                                       onToggleStar: _toggleStar,
                                       onToggleTrash: _toggleTrash,
                                       onOpenThread: (thread) {
@@ -707,6 +732,11 @@ class _EmailHubScreenState extends State<EmailHubScreen> {
                                       onSearch: _runSearch,
                                       onRefresh: _load,
                                       onLoadMore: () => _load(reset: false),
+                                      smartInboxEnabled:
+                                          _smartInbox && _mailbox == _Mailbox.inbox,
+                                      showSmartInboxToggle:
+                                          _mailbox == _Mailbox.inbox,
+                                      onToggleSmartInbox: _toggleSmartInbox,
                                       onToggleStar: _toggleStar,
                                       onToggleTrash: _toggleTrash,
                                       onOpenThread: (thread) {
@@ -868,6 +898,9 @@ class _MailboxList extends StatelessWidget {
     required this.onSearch,
     required this.onRefresh,
     required this.onLoadMore,
+    required this.smartInboxEnabled,
+    required this.showSmartInboxToggle,
+    required this.onToggleSmartInbox,
     required this.onToggleStar,
     required this.onToggleTrash,
     required this.onOpenThread,
@@ -891,6 +924,9 @@ class _MailboxList extends StatelessWidget {
   final VoidCallback onSearch;
   final VoidCallback onRefresh;
   final VoidCallback onLoadMore;
+  final bool smartInboxEnabled;
+  final bool showSmartInboxToggle;
+  final ValueChanged<bool> onToggleSmartInbox;
   final ValueChanged<EmailThreadSummary> onToggleStar;
   final ValueChanged<EmailThreadSummary> onToggleTrash;
   final ValueChanged<EmailThreadSummary> onOpenThread;
@@ -998,6 +1034,13 @@ class _MailboxList extends StatelessWidget {
                         icon: const Icon(Icons.link_off),
                         label: Text(AppStrings.of(context).disconnect),
                       ),
+                    if (connected && showSmartInboxToggle)
+                      FilterChip(
+                        selected: smartInboxEnabled,
+                        onSelected: onToggleSmartInbox,
+                        label: const Text('Smart Inbox'),
+                        avatar: const Icon(Icons.auto_awesome, size: 18),
+                      ),
                   ],
                 ),
               ],
@@ -1041,6 +1084,7 @@ class _MailboxList extends StatelessWidget {
               child: _ThreadCard(
                 thread: thread,
                 timestamp: formatTimestamp(thread.lastMessageAt),
+                smartInboxEnabled: smartInboxEnabled,
                 onToggleStar: () => onToggleStar(thread),
                 onToggleTrash: () => onToggleTrash(thread),
                 onTap: () => onOpenThread(thread),
@@ -1157,6 +1201,7 @@ class _ThreadCard extends StatelessWidget {
   const _ThreadCard({
     required this.thread,
     required this.timestamp,
+    required this.smartInboxEnabled,
     required this.onToggleStar,
     required this.onToggleTrash,
     required this.onTap,
@@ -1164,6 +1209,7 @@ class _ThreadCard extends StatelessWidget {
 
   final EmailThreadSummary thread;
   final String timestamp;
+  final bool smartInboxEnabled;
   final VoidCallback onToggleStar;
   final VoidCallback onToggleTrash;
   final VoidCallback onTap;
@@ -1172,6 +1218,9 @@ class _ThreadCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final participants = thread.participants.join(', ');
+    final priority = thread.triagePriority;
+    final showPriority =
+        smartInboxEnabled && priority != null && priority.trim().isNotEmpty;
 
     return Card(
       child: InkWell(
@@ -1220,6 +1269,25 @@ class _ThreadCard extends StatelessWidget {
                             fontSize: 16,
                           ),
                         ),
+                        if (showPriority) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              _PriorityBadge(priority: priority!),
+                              if ((thread.triageReason ?? '').isNotEmpty)
+                                Text(
+                                  thread.triageReason!,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: const Color(0xFF475569),
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -1292,6 +1360,37 @@ class _ThreadCard extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PriorityBadge extends StatelessWidget {
+  const _PriorityBadge({required this.priority});
+
+  final String priority;
+
+  @override
+  Widget build(BuildContext context) {
+    final normalized = priority.toLowerCase();
+    final color = switch (normalized) {
+      'high' => const Color(0xFFDC2626),
+      'medium' => const Color(0xFFD97706),
+      _ => const Color(0xFF2563EB),
+    };
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        'Priority ${normalized[0].toUpperCase()}${normalized.substring(1)}',
+        style: TextStyle(
+          color: color,
+          fontWeight: FontWeight.w800,
         ),
       ),
     );

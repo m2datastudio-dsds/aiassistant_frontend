@@ -1,4 +1,5 @@
 import 'api_client.dart';
+import '../location/location_context.dart';
 import '../storage/onboarding_store.dart';
 
 class ConversationItem {
@@ -158,6 +159,7 @@ class ChatApi {
     bool incognito = false,
     List<ChatMessage>? history,
     OnboardingProfile? onboardingProfile,
+    UserLocationContext? locationContext,
   }) async {
     final data = await _client.post('/chat/messages', {
       if (conversationId != null) 'conversationId': conversationId,
@@ -165,6 +167,7 @@ class ChatApi {
       if (title != null) 'title': title,
       if (preferredLanguage != null) 'preferredLanguage': preferredLanguage,
       if (onboardingProfile != null) 'onboardingProfile': onboardingProfile.toJson(),
+      if (locationContext != null) 'locationContext': locationContext.toJson(),
       if (incognito) 'incognito': true,
       if (incognito && history != null)
         'history': history
@@ -186,12 +189,14 @@ class ChatApi {
     String? assistantMessageId,
     String? preferredLanguage,
     OnboardingProfile? onboardingProfile,
+    UserLocationContext? locationContext,
   }) async {
     final data = await _client.post('/chat/messages/regenerate', {
       'conversationId': conversationId,
       if (assistantMessageId != null) 'assistantMessageId': assistantMessageId,
       if (preferredLanguage != null) 'preferredLanguage': preferredLanguage,
       if (onboardingProfile != null) 'onboardingProfile': onboardingProfile.toJson(),
+      if (locationContext != null) 'locationContext': locationContext.toJson(),
     });
     final reply = (data['reply'] as Map).cast<String, dynamic>();
     return ChatMessage.fromJson(reply);
@@ -203,6 +208,7 @@ class ChatApi {
     required String message,
     String? preferredLanguage,
     OnboardingProfile? onboardingProfile,
+    UserLocationContext? locationContext,
   }) async {
     final data = await _client.post('/chat/messages/edit-resend', {
       'conversationId': conversationId,
@@ -210,6 +216,7 @@ class ChatApi {
       'message': message,
       if (preferredLanguage != null) 'preferredLanguage': preferredLanguage,
       if (onboardingProfile != null) 'onboardingProfile': onboardingProfile.toJson(),
+      if (locationContext != null) 'locationContext': locationContext.toJson(),
     });
     final cid = data['conversationId'].toString();
     final um = ChatMessage.fromJson((data['message'] as Map).cast<String, dynamic>());
@@ -225,6 +232,7 @@ class ChatApi {
     bool incognito = false,
     List<ChatMessage>? history,
     OnboardingProfile? onboardingProfile,
+    UserLocationContext? locationContext,
   }) async {
     final data = await _client.post('/chat/quick-actions', {
       if (conversationId != null) 'conversationId': conversationId,
@@ -232,6 +240,7 @@ class ChatApi {
       if (text.trim().isNotEmpty) 'text': text.trim(),
       if (preferredLanguage != null) 'preferredLanguage': preferredLanguage,
       if (onboardingProfile != null) 'onboardingProfile': onboardingProfile.toJson(),
+      if (locationContext != null) 'locationContext': locationContext.toJson(),
       if (incognito) 'incognito': true,
       if (incognito && history != null)
         'history': history

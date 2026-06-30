@@ -67,6 +67,7 @@ class ReminderApi {
     required DateTime dueAt,
     String? timezone,
     String recurrence = 'NONE',
+    String status = 'ACTIVE',
   }) async {
     final data = await _client.post('/reminders', {
       'title': title,
@@ -74,6 +75,7 @@ class ReminderApi {
       'dueAt': dueAt.toIso8601String(),
       'timezone': timezone ?? '',
       'recurrence': recurrence,
+      'status': status,
     });
     return SmartReminder.fromJson((data['reminder'] as Map).cast<String, dynamic>());
   }

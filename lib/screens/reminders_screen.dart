@@ -185,6 +185,7 @@ class _RemindersScreenState extends State<RemindersScreen> {
     final notes = TextEditingController(text: reminder?.notes ?? '');
     var dueAt = reminder?.dueAt.toLocal() ?? DateTime.now().add(const Duration(hours: 1));
     var recurrence = reminder?.recurrence ?? 'NONE';
+    var status = reminder?.status ?? 'ACTIVE';
     String? error;
 
     await showDialog<void>(
@@ -214,7 +215,7 @@ class _RemindersScreenState extends State<RemindersScreen> {
               setModalState(() => error = strings.titleRequired);
               return;
             }
-            if (!dueAt.isAfter(DateTime.now())) {
+            if (status == 'ACTIVE' && !dueAt.isAfter(DateTime.now())) {
               setModalState(() => error = strings.chooseFutureDateTime);
               return;
             }
@@ -227,6 +228,7 @@ class _RemindersScreenState extends State<RemindersScreen> {
                   dueAt: dueAt,
                   timezone: _timezone,
                   recurrence: recurrence,
+                  status: status,
                 );
               } else {
                 savedReminder = await _api.updateReminder(
@@ -236,9 +238,15 @@ class _RemindersScreenState extends State<RemindersScreen> {
                   dueAt: dueAt,
                   timezone: reminder.timezone ?? _timezone,
                   recurrence: recurrence,
+                  status: status,
                 );
               }
-              final scheduled = await _scheduleLocalNotification(savedReminder);
+              final scheduled = savedReminder.status == 'ACTIVE'
+                  ? await _scheduleLocalNotification(savedReminder)
+                  : false;
+              if (savedReminder.status != 'ACTIVE') {
+                await _cancelLocalNotification(savedReminder.id);
+              }
               if (!context.mounted) return;
               Navigator.of(context).pop();
               await _load();
@@ -299,6 +307,18 @@ class _RemindersScreenState extends State<RemindersScreen> {
                       ],
                       onChanged: (value) {
                         if (value != null) setModalState(() => recurrence = value);
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<String>(
+                      initialValue: status,
+                      decoration: InputDecoration(labelText: strings.status),
+                      items: [
+                        DropdownMenuItem(value: 'ACTIVE', child: Text(strings.active)),
+                        DropdownMenuItem(value: 'COMPLETED', child: Text(strings.completed)),
+                      ],
+                      onChanged: (value) {
+                        if (value != null) setModalState(() => status = value);
                       },
                     ),
                     if (error != null) ...[
@@ -685,8 +705,6 @@ class _RemindersScreenState extends State<RemindersScreen> {
                                 minLines: 2,
                                 maxLines: 4,
                                 decoration: InputDecoration(
-                                  labelText: strings.aiReminder,
-                                  hintText: strings.aiReminderExample,
                                   prefixIcon: const Icon(Icons.auto_awesome),
                                 ),
                               ),
@@ -961,12 +979,6 @@ class _ReminderCard extends StatelessWidget {
           const SizedBox(width: 8),
           Column(
             children: [
-              if (!completed)
-                IconButton(
-                  tooltip: strings.complete,
-                  onPressed: onComplete,
-                  icon: const Icon(Icons.check_circle_outline),
-                ),
               IconButton(
                 tooltip: strings.edit,
                 onPressed: onEdit,

@@ -31,6 +31,10 @@ class EmailThreadSummary {
     required this.messageCount,
     required this.isStarred,
     required this.isInTrash,
+    required this.isUnread,
+    this.triagePriority,
+    this.triageReason,
+    this.triageScore,
     this.lastMessageAt,
   });
 
@@ -41,6 +45,10 @@ class EmailThreadSummary {
   final int messageCount;
   final bool isStarred;
   final bool isInTrash;
+  final bool isUnread;
+  final String? triagePriority;
+  final String? triageReason;
+  final int? triageScore;
   final DateTime? lastMessageAt;
 
   factory EmailThreadSummary.fromJson(Map<String, dynamic> json) {
@@ -55,6 +63,10 @@ class EmailThreadSummary {
       messageCount: (json['messageCount'] as num?)?.toInt() ?? 0,
       isStarred: json['isStarred'] == true,
       isInTrash: json['isInTrash'] == true,
+      isUnread: json['isUnread'] == true,
+      triagePriority: json['triagePriority']?.toString(),
+      triageReason: json['triageReason']?.toString(),
+      triageScore: (json['triageScore'] as num?)?.toInt(),
       lastMessageAt: json['lastMessageAt'] != null
           ? DateTime.tryParse(json['lastMessageAt'].toString())
           : null,
@@ -208,12 +220,14 @@ class EmailApi {
     int maxResults = 20,
     String query = '',
     String? pageToken,
+    bool triage = false,
   }) async {
     final params = <String>[
       'maxResults=$maxResults',
       if (query.trim().isNotEmpty) 'q=${Uri.encodeQueryComponent(query.trim())}',
       if (pageToken != null && pageToken.isNotEmpty)
         'pageToken=${Uri.encodeQueryComponent(pageToken)}',
+      if (triage) 'triage=true',
     ].join('&');
     final data = await _client.get('/email/threads?$params');
     final threads = (data['threads'] as List? ?? const [])

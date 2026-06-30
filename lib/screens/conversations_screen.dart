@@ -1,18 +1,27 @@
 // ignore_for_file: unused_element, unused_field
 
 import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
 
 import '../accessibility/accessibility_controller.dart';
+import '../clipboard/clipboard_bottom_sheet.dart';
+import '../clipboard/clipboard_provider.dart';
+import '../location/location_context.dart';
 import '../localization/app_locale_controller.dart';
 import '../localization/app_strings.dart';
 import '../net/api_client.dart';
 import '../net/auth_api.dart';
 import '../net/chat_api.dart';
+import '../net/clipboard_api.dart';
+import '../net/insights_api.dart';
+import '../net/vault_api.dart';
 import '../storage/onboarding_store.dart';
 import '../ui/premium_surface.dart';
 import 'chat_screen.dart';
 import 'conversational_onboarding_screen.dart';
 import 'email_hub_screen.dart';
+import 'habit_tracker_screen.dart';
+import 'knowledge_vault_screen.dart';
 import 'login_screen.dart';
 import 'profile_screen.dart';
 import 'reminders_screen.dart';
@@ -25,27 +34,208 @@ class ConversationsScreen extends StatefulWidget {
   State<ConversationsScreen> createState() => _ConversationsScreenState();
 }
 
-class _ConversationsScreenState extends State<ConversationsScreen> {
+class _ConversationsScreenState extends State<ConversationsScreen>
+    with WidgetsBindingObserver {
   final _chat = ChatApi();
   final _auth = AuthApi();
+  final _insightsApi = InsightsApi();
+  final _vaultApi = VaultApi();
+  final _clipboardProvider = ClipboardProvider();
+  final _location = LocationContextService();
   final _onboardingStore = OnboardingStore();
   final _search = TextEditingController();
 
   bool _loading = true;
+  bool _locationAwareEnabled = false;
   bool _onboardingChecked = false;
+  bool _pendingEnableLocationAware = false;
+  bool _clipboardSheetOpen = false;
   String? _error;
   List<ConversationItem> _items = const [];
   List<FavoriteItem> _favorites = const [];
+  AppUsageInsights? _insights;
   String _query = '';
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _clipboardProvider.onAnalysis = _showClipboardSuggestion;
+    _clipboardProvider.load();
+    _loadLocationPreference();
     _load();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _pendingEnableLocationAware) {
+      _completePendingLocationEnable();
+    }
+  }
+
+  Future<void> _loadLocationPreference() async {
+    final enabled = await _location.isEnabled();
+    if (!mounted) return;
+    setState(() => _locationAwareEnabled = enabled);
+  }
+
+  Future<void> _setLocationAwareEnabled(
+    bool value,
+    void Function(void Function())? setSheetState,
+  ) async {
+    if (value) {
+      final hasAccess = await _location.requestAccess();
+      if (!hasAccess) {
+        final debug = await _location.debugStatus();
+        final permission = await _location.permissionStatus();
+        if (permission == LocationPermission.deniedForever) {
+          _pendingEnableLocationAware = true;
+          await _location.openAppSettings();
+        }
+        if (!mounted) return;
+        await _showLocationStatusDialog(
+          title: 'Location access needed',
+          debug: debug,
+          message: permission == LocationPermission.deniedForever
+              ? 'Location permission is blocked for this app.'
+              : 'The app could not get location permission.',
+          nextSteps: permission == LocationPermission.deniedForever
+              ? 'Open app settings and allow Location for this app, then return.'
+              : 'Allow location permission for this app, then try again.',
+        );
+        return;
+      }
+
+      final liveLocationReady = await _location.canResolveLiveLocation();
+      if (!liveLocationReady) {
+        final debug = await _location.debugStatus();
+        final serviceEnabled = debug.serviceEnabled;
+        if (!serviceEnabled) {
+          _pendingEnableLocationAware = true;
+          await _location.openLocationSettings();
+          if (!mounted) return;
+          await _showLocationStatusDialog(
+            title: 'Device location is off',
+            debug: debug,
+            message:
+                'Android is reporting that device location/GPS is off for this app.',
+            nextSteps:
+                'Turn on Location/GPS in phone settings, then return to the app.',
+          );
+          return;
+        }
+
+        if (!mounted) return;
+        await _showLocationStatusDialog(
+          title: 'Live location fetch failed',
+          debug: debug,
+          message:
+              'Permission is allowed and device location appears to be on, but the app still could not get a live location fix.',
+          nextSteps:
+              'Open Google Maps once and wait for your current location to appear, then return and enable Location-aware assistant again.',
+        );
+        return;
+      }
+    }
+
+    await _location.setEnabled(value);
+    if (!mounted) return;
+    setState(() => _locationAwareEnabled = value);
+    setSheetState?.call(() {});
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          value
+              ? 'Location-aware assistant enabled'
+              : 'Location-aware assistant disabled',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _completePendingLocationEnable() async {
+    _pendingEnableLocationAware = false;
+
+    final hasAccess = await _location.requestAccess();
+    if (!hasAccess) return;
+
+    final liveLocationReady = await _location.canResolveLiveLocation();
+    if (!liveLocationReady) return;
+
+    await _location.setEnabled(true);
+    if (!mounted) return;
+    setState(() => _locationAwareEnabled = true);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Location-aware assistant enabled'),
+      ),
+    );
+  }
+
+  Future<void> _showLocationStatusDialog({
+    required String title,
+    required LocationDebugStatus debug,
+    required String message,
+    required String nextSteps,
+  }) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(message),
+              const SizedBox(height: 8),
+              Text(
+                'Current status',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              const SizedBox(height: 8),
+              Text('Permission: ${debug.permission.name}'),
+              Text(
+                  'Device location service: ${debug.serviceEnabled ? 'on' : 'off'}'),
+              Text(
+                'Live location test: ${debug.canResolveLiveLocation ? 'passed' : 'failed'}',
+              ),
+              if ((debug.liveLocationError ?? '').isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'System error: ${debug.liveLocationError}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              const SizedBox(height: 14),
+              Text(
+                'What to do',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              const SizedBox(height: 8),
+              Text(nextSteps),
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _clipboardProvider.dispose();
     _search.dispose();
     super.dispose();
   }
@@ -58,10 +248,17 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
     try {
       final items = await _chat.listConversations(query: _query);
       final favorites = await _chat.listFavorites();
+      AppUsageInsights? insights;
+      try {
+        insights = await _insightsApi.getInsights();
+      } catch (_) {
+        insights = null;
+      }
       if (!mounted) return;
       setState(() {
         _items = items;
         _favorites = favorites;
+        _insights = insights;
       });
       await _maybeOpenOnboarding(itemsCount: items.length);
     } on ApiException catch (e) {
@@ -88,7 +285,6 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
   }
 
   Future<void> _logout() async {
-
     await _auth.logout();
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
@@ -104,7 +300,8 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(strings.deleteConversationQuestion),
-        content: Text('${strings.deleteConversationBody} "$title" and all messages in it.'),
+        content: Text(
+            '${strings.deleteConversationBody} "$title" and all messages in it.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -145,12 +342,14 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
   String _formatUpdated(DateTime value) {
     final local = value.toLocal();
     final now = DateTime.now();
-    final isToday =
-        local.year == now.year && local.month == now.month && local.day == now.day;
+    final isToday = local.year == now.year &&
+        local.month == now.month &&
+        local.day == now.day;
     if (isToday) {
-      final hour =
-          local.hour == 0 ? 12 : (local.hour > 12 ? local.hour - 12 : local.hour);
-          final minute = local.minute.toString().padLeft(2, '0');
+      final hour = local.hour == 0
+          ? 12
+          : (local.hour > 12 ? local.hour - 12 : local.hour);
+      final minute = local.minute.toString().padLeft(2, '0');
       final suffix = local.hour >= 12 ? 'PM' : 'AM';
       return '${AppStrings.of(context).latestUpdate}, $hour:$minute $suffix';
     }
@@ -158,13 +357,15 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
   }
 
   void _openChat({String? conversationId}) {
-    Navigator.of(context).push(
+    Navigator.of(context)
+        .push(
       MaterialPageRoute(
         builder: (_) => ChatScreen(conversationId: conversationId),
       ),
-    ).then((_) {
+    )
+        .then((_) {
       if (mounted) _load();
-      });
+    });
   }
 
   Future<void> _openOnboarding() async {
@@ -179,6 +380,12 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
   void _openProfile() {
     Navigator.of(context).push(
       MaterialPageRoute(builder: (_) => const ProfileScreen()),
+    );
+  }
+
+  void _openKnowledgeVault() {
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const KnowledgeVaultScreen()),
     );
   }
 
@@ -278,10 +485,33 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
                             },
                           ),
                           const SizedBox(height: 10),
+                          _SettingsSwitchTile(
+                            icon: Icons.location_on_outlined,
+                            title: 'Location-aware assistant',
+                            subtitle: 'Use current location for nearby help',
+                            value: _locationAwareEnabled,
+                            onChanged: (value) {
+                              _setLocationAwareEnabled(value, setSheetState);
+                            },
+                          ),
+                          const SizedBox(height: 10),
+                          _SettingsSwitchTile(
+                            icon: Icons.content_paste_search_outlined,
+                            title: 'Contextual Clipboard AI',
+                            subtitle:
+                                'Detect copied text and suggest smart actions',
+                            value: _clipboardProvider.enabled,
+                            onChanged: (value) async {
+                              await _clipboardProvider.setEnabled(value);
+                              setSheetState(() {});
+                            },
+                          ),
+                          const SizedBox(height: 10),
                           _SettingsActionTile(
                             icon: Icons.accessibility_new_outlined,
                             title: 'Accessibility mode',
-                            subtitle: 'Screen reader labels, large text, contrast',
+                            subtitle:
+                                'Screen reader labels, large text, contrast',
                             onTap: () {
                               Navigator.of(context).pop();
                               _openAccessibilitySettings();
@@ -352,7 +582,8 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
                       ),
                       itemBuilder: (context, index) {
                         final item = _items[index];
-                        final title = item.title ?? strings.untitledConversation;
+                        final title =
+                            item.title ?? strings.untitledConversation;
                         return ListTile(
                           contentPadding: EdgeInsets.zero,
                           leading: const Icon(
@@ -363,8 +594,8 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
                             title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
                               color: Color(0xFFE6ECFF),
                               fontWeight: FontWeight.w800,
                             ),
@@ -450,8 +681,8 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
                             item.title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
                               color: Color(0xFFE6ECFF),
                               fontWeight: FontWeight.w800,
                             ),
@@ -460,8 +691,8 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
                             item.content,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Color(0xFFA8A2B4)),
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: Color(0xFFA8A2B4)),
                           ),
                           onTap: () {
                             Navigator.of(context).pop();
@@ -611,6 +842,70 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
     return value.trim();
   }
 
+  Future<String?> _promptNearbyPlaceType() async {
+    final controller = TextEditingController();
+    final value = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Find nearby places'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'What would you like to find near your current location?',
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final suggestion in const [
+                    'hospital',
+                    'cafe',
+                    'restaurant',
+                    'ATM',
+                    'pharmacy',
+                    'hotel',
+                  ])
+                    ActionChip(
+                      label: Text(suggestion),
+                      onPressed: () => Navigator.of(context).pop(suggestion),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: controller,
+                autofocus: true,
+                minLines: 1,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  hintText:
+                      'Or type a place type like bank, clinic, fuel station',
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(AppStrings.of(context).cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(controller.text.trim()),
+            child: const Text('Search'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (value == null || value.trim().isEmpty) return null;
+    return value.trim();
+  }
+
   Future<void> _openQuickAction(String action) async {
     switch (action) {
       case 'email':
@@ -637,6 +932,34 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
           MaterialPageRoute(builder: (_) => const VoiceAssistantScreen()),
         );
         break;
+      case 'nearby':
+        final locationAwareEnabled = await _location.isEnabled();
+        if (!locationAwareEnabled) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Turn on Location-aware assistant in Settings first to use nearby place search.',
+              ),
+            ),
+          );
+          return;
+        }
+        final placeType = await _promptNearbyPlaceType();
+        if (placeType == null) return;
+        Navigator.of(context)
+            .push(
+          MaterialPageRoute(
+            builder: (_) => ChatScreen(
+              initialMessage:
+                  'Find nearby $placeType near me using my current location. Show real nearby places with name, address when available, and distance from me. Do not guess area names if live place results are weak.',
+            ),
+          ),
+        )
+            .then((_) {
+          if (mounted) _load();
+        });
+        break;
       case 'translate':
         final translateText = await _promptQuickActionInput(
           title: 'What text should I translate?',
@@ -644,14 +967,16 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
           actionLabel: 'Translate',
         );
         if (translateText == null) return;
-        Navigator.of(context).push(
+        Navigator.of(context)
+            .push(
           MaterialPageRoute(
             builder: (_) => ChatScreen(
               initialQuickAction: 'translate',
               initialQuickActionText: translateText,
             ),
           ),
-        ).then((_) {
+        )
+            .then((_) {
           if (mounted) _load();
         });
         break;
@@ -663,17 +988,164 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
           actionLabel: 'Explain',
         );
         if (explainText == null) return;
-        Navigator.of(context).push(
+        Navigator.of(context)
+            .push(
           MaterialPageRoute(
             builder: (_) => ChatScreen(
               initialQuickAction: 'explain',
               initialQuickActionText: explainText,
             ),
           ),
-        ).then((_) {
+        )
+            .then((_) {
           if (mounted) _load();
         });
         break;
+    }
+  }
+
+  Future<void> _showClipboardSuggestion(ClipboardAnalysis analysis) async {
+    if (!mounted || _clipboardSheetOpen || !_clipboardProvider.enabled) return;
+
+    _clipboardSheetOpen = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) {
+        _clipboardSheetOpen = false;
+        return;
+      }
+
+      await showClipboardAiBottomSheet(
+        context: context,
+        analysis: analysis,
+        onAction: (action) => _handleClipboardAction(action, analysis),
+        onDisable: () async {
+          await _clipboardProvider.setEnabled(false);
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Contextual Clipboard AI disabled')),
+          );
+        },
+      );
+
+      _clipboardSheetOpen = false;
+    });
+  }
+
+  Future<void> _handleClipboardAction(
+    ClipboardActionSuggestion action,
+    ClipboardAnalysis analysis,
+  ) async {
+    final copiedText = analysis.text;
+
+    switch (action.action) {
+      case 'create_reminder':
+      case 'add_calendar':
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => RemindersScreen(initialAiPrompt: copiedText),
+          ),
+        );
+        break;
+      case 'generate_reply':
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => EmailHubScreen(
+              autoOpenComposer: true,
+              initialComposeContext:
+                  'Generate a professional reply for this copied content:\n\n$copiedText',
+            ),
+          ),
+        );
+        break;
+      case 'save_vault':
+      case 'save_snippet':
+      case 'save_location':
+      case 'mark_important':
+      case 'save_contact':
+        await _saveClipboardToVault(analysis, action.label);
+        break;
+      case 'open_maps':
+      case 'navigate':
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => ChatScreen(
+              initialMessage:
+                  'Use this copied location or address and help me with maps or navigation steps:\n\n$copiedText',
+            ),
+          ),
+        );
+        break;
+      case 'summarize_website':
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => ChatScreen(
+              initialMessage:
+                  'Summarize this website or URL and give key takeaways:\n\n$copiedText',
+            ),
+          ),
+        );
+        break;
+      case 'explain_code':
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => ChatScreen(
+              initialMessage:
+                  'Explain this code clearly and identify any issues:\n\n$copiedText',
+            ),
+          ),
+        );
+        break;
+      case 'optimize_code':
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => ChatScreen(
+              initialMessage:
+                  'Optimize this code and explain the improvements:\n\n$copiedText',
+            ),
+          ),
+        );
+        break;
+      case 'call_number':
+      case 'open_link':
+      case 'summarize':
+      case 'ask_ai':
+      default:
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => ChatScreen(
+              initialMessage:
+                  '${action.label} for this copied content:\n\n$copiedText',
+            ),
+          ),
+        );
+        break;
+    }
+  }
+
+  Future<void> _saveClipboardToVault(
+    ClipboardAnalysis analysis,
+    String actionLabel,
+  ) async {
+    try {
+      await _vaultApi.createNote(
+        title: '${analysis.type.toUpperCase()} clipboard note',
+        content: analysis.text,
+        tags: [
+          'clipboard-ai',
+          analysis.type,
+          actionLabel.toLowerCase().replaceAll(' ', '-'),
+        ],
+      );
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Saved to Personal Knowledge Vault')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not save to Vault: $error')),
+      );
     }
   }
 
@@ -699,6 +1171,12 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
           Navigator.of(context).pop();
           Navigator.of(context).push(
             MaterialPageRoute(builder: (_) => const RemindersScreen()),
+          );
+        },
+        onOpenHabitTracker: () {
+          Navigator.of(context).pop();
+          Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const HabitTrackerScreen()),
           );
         },
         onOpenVoiceAssistant: () {
@@ -727,7 +1205,7 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
       bottomNavigationBar: _DashboardBottomNav(
         onHome: () {},
         onChats: _showAllConversations,
-        onAlerts: _showFavorites,
+        onAlerts: _openKnowledgeVault,
         onProfile: _openProfile,
       ),
       body: PremiumBackground(
@@ -746,6 +1224,7 @@ class _ConversationsScreenState extends State<ConversationsScreen> {
                         : _MobileDashboardContent(
                             items: _items,
                             favorites: _favorites,
+                            insights: _insights,
                             query: _query,
                             searchController: _search,
                             formatUpdated: _formatUpdated,
@@ -800,6 +1279,7 @@ class _MobileDashboardContent extends StatelessWidget {
   const _MobileDashboardContent({
     required this.items,
     required this.favorites,
+    required this.insights,
     required this.query,
     required this.searchController,
     required this.formatUpdated,
@@ -819,6 +1299,7 @@ class _MobileDashboardContent extends StatelessWidget {
 
   final List<ConversationItem> items;
   final List<FavoriteItem> favorites;
+  final AppUsageInsights? insights;
   final String query;
   final TextEditingController searchController;
   final String Function(DateTime value) formatUpdated;
@@ -972,10 +1453,20 @@ class _MobileDashboardContent extends StatelessWidget {
                   color: const Color(0xFF22DDD1),
                   onTap: () => onOpenAiQuickAction('voice'),
                 ),
+                _StudioQuickAction(
+                  icon: Icons.place_outlined,
+                  label: 'Nearby',
+                  color: const Color(0xFF74B9FF),
+                  onTap: () => onOpenAiQuickAction('nearby'),
+                ),
               ],
             ),
           ),
           const SizedBox(height: 26),
+          if (insights != null) ...[
+            _StudioInsightsCard(insights: insights!),
+            const SizedBox(height: 26),
+          ],
           _StudioFavoritesCard(
             favorites: favorites,
             onOpenFavorites: onOpenFavorites,
@@ -1135,8 +1626,8 @@ class _SettingsActionTile extends StatelessWidget {
                       title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
                         color: Color(0xFFE6ECFF),
                         fontWeight: FontWeight.w900,
                       ),
@@ -1146,8 +1637,8 @@ class _SettingsActionTile extends StatelessWidget {
                       subtitle,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
                         color: Color(0xFFA8A2B4),
                         fontSize: 12,
                         fontWeight: FontWeight.w700,
@@ -1160,6 +1651,72 @@ class _SettingsActionTile extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _SettingsSwitchTile extends StatelessWidget {
+  const _SettingsSwitchTile({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF151D32),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFF33405A)),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, color: const Color(0xFF40E4D2)),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Color(0xFFE6ECFF),
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  subtitle,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Color(0xFFA8A2B4),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Switch(
+            value: value,
+            onChanged: onChanged,
+            activeColor: const Color(0xFF40E4D2),
+          ),
+        ],
       ),
     );
   }
@@ -1238,7 +1795,8 @@ class _StudioFavoritesCard extends StatelessWidget {
                     onPressed: onOpenFavorites,
                     style: TextButton.styleFrom(
                       foregroundColor: const Color(0xFFBDEBE5),
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
                       minimumSize: Size.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
@@ -1288,13 +1846,493 @@ class _StudioFavoritesCard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(color: Color(0xFFA8A2B4)),
                     ),
-                    onTap: () => onOpenChat(conversationId: item.conversationId),
+                    onTap: () =>
+                        onOpenChat(conversationId: item.conversationId),
                   ),
                 ),
             ],
           ),
         ),
       ),
+    );
+  }
+}
+
+class _StudioInsightsCard extends StatelessWidget {
+  const _StudioInsightsCard({required this.insights});
+
+  final AppUsageInsights insights;
+
+  @override
+  Widget build(BuildContext context) {
+    final metrics = insights.metrics;
+
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: const Color(0xFF33405A), width: 1.2),
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            Color(0xFF152033),
+            Color(0xFF1B233D),
+            Color(0xFF162742),
+          ],
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF050912).withValues(alpha: 0.26),
+            blurRadius: 18,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF222A4A),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: const Icon(
+                  Icons.insights_outlined,
+                  color: Color(0xFF40E4D2),
+                ),
+              ),
+              const SizedBox(width: 12),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'App Usage Insights',
+                      style: TextStyle(
+                        color: Color(0xFFE6ECFF),
+                        fontWeight: FontWeight.w900,
+                        fontSize: 18,
+                      ),
+                    ),
+                    SizedBox(height: 2),
+                    Text(
+                      'AI analysis of your workspace behavior',
+                      style: TextStyle(
+                        color: Color(0xFFA8A2B4),
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              _InsightsScoreBadge(score: insights.score),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Text(
+            insights.summary,
+            style: const TextStyle(
+              color: Color(0xFFD6DDF3),
+              fontWeight: FontWeight.w700,
+              height: 1.4,
+            ),
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              _InsightsMetricPill(
+                label: 'Focus',
+                value: insights.focusArea,
+                color: const Color(0xFFE7B4FF),
+              ),
+              _InsightsMetricPill(
+                label: 'Momentum',
+                value: insights.momentum,
+                color: const Color(0xFFFFC66D),
+              ),
+              _InsightsMetricPill(
+                label: 'Due today',
+                value: '${metrics.dueTodayReminders}',
+                color: const Color(0xFF40E4D2),
+              ),
+              _InsightsMetricPill(
+                label: 'Vault',
+                value: '${metrics.vaultNotesTotal}',
+                color: const Color(0xFF74B9FF),
+              ),
+              _InsightsMetricPill(
+                label: 'Gmail',
+                value: metrics.gmailConnected ? 'Connected' : 'Not linked',
+                color: const Color(0xFFFF98BF),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          _InsightsActionBanner(text: insights.nextBestAction),
+          const SizedBox(height: 16),
+          if (insights.moduleUsage.isNotEmpty) ...[
+            const Text(
+              'Module signals',
+              style: TextStyle(
+                color: Color(0xFFE6ECFF),
+                fontWeight: FontWeight.w900,
+                fontSize: 15,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: insights.moduleUsage
+                  .map((item) => _InsightsModuleChip(item: item))
+                  .toList(),
+            ),
+            const SizedBox(height: 16),
+          ],
+          if (insights.strengths.isNotEmpty) ...[
+            _InsightsSection(
+              title: 'What is going well',
+              accent: const Color(0xFF40E4D2),
+              items: insights.strengths,
+            ),
+            const SizedBox(height: 14),
+          ],
+          if (insights.watchouts.isNotEmpty) ...[
+            _InsightsSection(
+              title: 'What to watch',
+              accent: const Color(0xFFFF98BF),
+              items: insights.watchouts,
+            ),
+            const SizedBox(height: 14),
+          ],
+          const Text(
+            'Personalized tips',
+            style: TextStyle(
+              color: Color(0xFFE6ECFF),
+              fontWeight: FontWeight.w900,
+              fontSize: 15,
+            ),
+          ),
+          const SizedBox(height: 10),
+          ...insights.tips.asMap().entries.map(
+                (entry) => Padding(
+                  padding: EdgeInsets.only(
+                    bottom: entry.key == insights.tips.length - 1 ? 0 : 10,
+                  ),
+                  child: _InsightsTipRow(
+                    index: entry.key + 1,
+                    text: entry.value,
+                  ),
+                ),
+              ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InsightsActionBanner extends StatelessWidget {
+  const _InsightsActionBanner({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF221B44),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFF4A3C7A)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(
+            Icons.track_changes_outlined,
+            color: Color(0xFFE7B4FF),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Next best action',
+                  style: TextStyle(
+                    color: Color(0xFFE6ECFF),
+                    fontWeight: FontWeight.w900,
+                    fontSize: 13,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  text,
+                  style: const TextStyle(
+                    color: Color(0xFFD6DDF3),
+                    fontWeight: FontWeight.w700,
+                    height: 1.35,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InsightsModuleChip extends StatelessWidget {
+  const _InsightsModuleChip({required this.item});
+
+  final AppUsageModuleStat item;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101827),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFF2D3B55)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            item.name,
+            style: const TextStyle(
+              color: Color(0xFFE6ECFF),
+              fontWeight: FontWeight.w900,
+              fontSize: 12,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            '${item.value}',
+            style: const TextStyle(
+              color: Color(0xFF74B9FF),
+              fontWeight: FontWeight.w900,
+              fontSize: 14,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            item.status,
+            style: const TextStyle(
+              color: Color(0xFFA8A2B4),
+              fontWeight: FontWeight.w700,
+              fontSize: 11,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InsightsSection extends StatelessWidget {
+  const _InsightsSection({
+    required this.title,
+    required this.accent,
+    required this.items,
+  });
+
+  final String title;
+  final Color accent;
+  final List<String> items;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          style: const TextStyle(
+            color: Color(0xFFE6ECFF),
+            fontWeight: FontWeight.w900,
+            fontSize: 15,
+          ),
+        ),
+        const SizedBox(height: 10),
+        ...items.map(
+          (item) => Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: accent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    item,
+                    style: const TextStyle(
+                      color: Color(0xFFD6DDF3),
+                      fontWeight: FontWeight.w700,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _InsightsScoreBadge extends StatelessWidget {
+  const _InsightsScoreBadge({required this.score});
+
+  final int score;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF2C2352),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFF51446D)),
+      ),
+      child: Column(
+        children: [
+          const Text(
+            'Score',
+            style: TextStyle(
+              color: Color(0xFFA8A2B4),
+              fontWeight: FontWeight.w800,
+              fontSize: 11,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            '$score',
+            style: const TextStyle(
+              color: Color(0xFFE7B4FF),
+              fontWeight: FontWeight.w900,
+              fontSize: 18,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InsightsMetricPill extends StatelessWidget {
+  const _InsightsMetricPill({
+    required this.label,
+    required this.value,
+    required this.color,
+  });
+
+  final String label;
+  final String value;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101827),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFF2D3B55)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(
+              color: Color(0xFFA8A2B4),
+              fontWeight: FontWeight.w800,
+              fontSize: 11,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            value,
+            style: TextStyle(
+              color: color,
+              fontWeight: FontWeight.w900,
+              fontSize: 13,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InsightsTipRow extends StatelessWidget {
+  const _InsightsTipRow({
+    required this.index,
+    required this.text,
+  });
+
+  final int index;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: 24,
+          height: 24,
+          margin: const EdgeInsets.only(top: 1),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1E2B47),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Center(
+            child: Text(
+              '$index',
+              style: const TextStyle(
+                color: Color(0xFF40E4D2),
+                fontWeight: FontWeight.w900,
+                fontSize: 12,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: Color(0xFFD6DDF3),
+              fontWeight: FontWeight.w700,
+              height: 1.35,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -1390,7 +2428,8 @@ class _StudioQuickAction extends StatelessWidget {
                 decoration: BoxDecoration(
                   color: const Color(0xFF151D32),
                   borderRadius: BorderRadius.circular(18),
-                  border: Border.all(color: const Color(0xFF33405A), width: 1.2),
+                  border:
+                      Border.all(color: const Color(0xFF33405A), width: 1.2),
                 ),
                 child: Center(
                   child: Icon(icon, color: color, size: 26),
@@ -2003,8 +3042,8 @@ class _MobileActionCard extends StatelessWidget {
                       title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.titleMedium?.copyWith(
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.titleMedium?.copyWith(
                         color: const Color(0xFFE8EDF7),
                         fontWeight: FontWeight.w800,
                       ),
@@ -2014,8 +3053,8 @@ class _MobileActionCard extends StatelessWidget {
                       subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodySmall?.copyWith(
                         color: const Color(0xFF7D8494),
                         fontWeight: FontWeight.w700,
                       ),
@@ -2083,8 +3122,8 @@ class _MobileConversationRow extends StatelessWidget {
                       title,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.titleSmall?.copyWith(
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.titleSmall?.copyWith(
                         color: const Color(0xFFE8EDF7),
                         fontWeight: FontWeight.w800,
                       ),
@@ -2094,8 +3133,8 @@ class _MobileConversationRow extends StatelessWidget {
                       updatedAt,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodySmall?.copyWith(
                         color: const Color(0xFF7D8494),
                         fontWeight: FontWeight.w700,
                       ),
@@ -2106,7 +3145,8 @@ class _MobileConversationRow extends StatelessWidget {
               IconButton(
                 tooltip: 'Delete conversation',
                 onPressed: onDelete,
-                icon: const Icon(Icons.delete_outline, color: Color(0xFF7D8494)),
+                icon:
+                    const Icon(Icons.delete_outline, color: Color(0xFF7D8494)),
               ),
             ],
           ),
@@ -2414,7 +3454,8 @@ class _DashboardContent extends StatelessWidget {
                 final headline = Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const GradientIconBox(icon: Icons.dashboard_customize_outlined),
+                    const GradientIconBox(
+                        icon: Icons.dashboard_customize_outlined),
                     const SizedBox(height: 18),
                     Text(
                       strings.controlCenter,
@@ -2552,8 +3593,8 @@ class _DashboardContent extends StatelessWidget {
                             padding: const EdgeInsets.only(bottom: 10),
                             child: _FavoriteCard(
                               item: item,
-                              onTap: () =>
-                                  onOpenChat(conversationId: item.conversationId),
+                              onTap: () => onOpenChat(
+                                  conversationId: item.conversationId),
                               onDelete: () => onDeleteFavorite(item),
                             ),
                           ),
@@ -2614,6 +3655,11 @@ class _DashboardContent extends StatelessWidget {
                       icon: Icons.mic_none_outlined,
                       label: 'Voice',
                       onTap: () => onOpenAiQuickAction('voice'),
+                    ),
+                    _AiActionChip(
+                      icon: Icons.place_outlined,
+                      label: 'Nearby',
+                      onTap: () => onOpenAiQuickAction('nearby'),
                     ),
                   ],
                 ),
@@ -2678,11 +3724,21 @@ class _DashboardContent extends StatelessWidget {
                 spacing: 12,
                 runSpacing: 12,
                 children: [
-                  SizedBox(width: (constraints.maxWidth - 12) / 2, child: conversationAction),
-                  SizedBox(width: (constraints.maxWidth - 12) / 2, child: modulesAction),
-                  SizedBox(width: (constraints.maxWidth - 12) / 2, child: remindersAction),
-                  SizedBox(width: (constraints.maxWidth - 12) / 2, child: onboardingAction),
-                  SizedBox(width: (constraints.maxWidth - 12) / 2, child: voiceAction),
+                  SizedBox(
+                      width: (constraints.maxWidth - 12) / 2,
+                      child: conversationAction),
+                  SizedBox(
+                      width: (constraints.maxWidth - 12) / 2,
+                      child: modulesAction),
+                  SizedBox(
+                      width: (constraints.maxWidth - 12) / 2,
+                      child: remindersAction),
+                  SizedBox(
+                      width: (constraints.maxWidth - 12) / 2,
+                      child: onboardingAction),
+                  SizedBox(
+                      width: (constraints.maxWidth - 12) / 2,
+                      child: voiceAction),
                 ],
               );
             },
@@ -2752,6 +3808,7 @@ class _DashboardSidebar extends StatelessWidget {
     required this.onNewChat,
     required this.onOpenIntegrations,
     required this.onOpenReminders,
+    required this.onOpenHabitTracker,
     required this.onOpenVoiceAssistant,
     required this.onOpenOnboarding,
     required this.onOpenProfile,
@@ -2762,6 +3819,7 @@ class _DashboardSidebar extends StatelessWidget {
   final VoidCallback onNewChat;
   final VoidCallback onOpenIntegrations;
   final VoidCallback onOpenReminders;
+  final VoidCallback onOpenHabitTracker;
   final VoidCallback onOpenVoiceAssistant;
   final VoidCallback onOpenOnboarding;
   final VoidCallback onOpenProfile;
@@ -2776,8 +3834,8 @@ class _DashboardSidebar extends StatelessWidget {
     return Drawer(
       child: SafeArea(
         child: Column(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 18, 20, 14),
               child: Row(
@@ -2837,6 +3895,11 @@ class _DashboardSidebar extends StatelessWidget {
                     onTap: onOpenReminders,
                   ),
                   _SidebarTile(
+                    icon: Icons.track_changes_outlined,
+                    title: 'Habit Tracker',
+                    onTap: onOpenHabitTracker,
+                  ),
+                  _SidebarTile(
                     icon: Icons.mic_none_outlined,
                     title: strings.voiceAssistant,
                     onTap: onOpenVoiceAssistant,
@@ -2862,8 +3925,8 @@ class _DashboardSidebar extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
               child: Column(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(14),
@@ -3031,8 +4094,8 @@ class _DashboardStat extends StatelessWidget {
                   value,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.titleSmall?.copyWith(
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.titleSmall?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -3173,8 +4236,8 @@ class _ConversationCard extends StatelessWidget {
                   title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.titleMedium?.copyWith(
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -3238,8 +4301,8 @@ class _FavoriteCard extends StatelessWidget {
                   item.title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.titleMedium?.copyWith(
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -3255,8 +4318,8 @@ class _FavoriteCard extends StatelessWidget {
                   item.content,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodyMedium?.copyWith(
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
@@ -3340,7 +4403,8 @@ class _ErrorState extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.error_outline, size: 42, color: theme.colorScheme.error),
+                Icon(Icons.error_outline,
+                    size: 42, color: theme.colorScheme.error),
                 const SizedBox(height: 12),
                 Text(message, textAlign: TextAlign.center),
                 const SizedBox(height: 16),
@@ -3390,5 +4454,3 @@ class _AnimatedEntry extends StatelessWidget {
     );
   }
 }
-
-
